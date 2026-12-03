@@ -64,4 +64,10 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .body(Map.of("error", "internal_server_error", "message", "An unexpected error occurred."));
     }
+
+    @ExceptionHandler(InvalidIdException.class)
+    public ResponseEntity<Map<String, String>> handleInvalidId(InvalidIdException ex) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(Map.of("error", "bad_request", "message", ex.getMessage()));
+    }
 }

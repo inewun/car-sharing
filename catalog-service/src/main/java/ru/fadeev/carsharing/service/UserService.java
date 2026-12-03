@@ -7,6 +7,7 @@ import org.springframework.stereotype.Service;
 import ru.fadeev.carsharing.DTO.User.UserCreateRequest;
 import ru.fadeev.carsharing.DTO.User.UserIdResponse;
 import ru.fadeev.carsharing.DTO.User.UserResponse;
+import ru.fadeev.carsharing.exception.InvalidIdException;
 import ru.fadeev.carsharing.exception.TooYoungException;
 import ru.fadeev.carsharing.exception.UserNotFoundException;
 import ru.fadeev.carsharing.model.User;
@@ -44,8 +45,13 @@ public class UserService {
 
     @Transactional(readOnly = true)
     public UserIdResponse getUserById(Long id) {
+        if (id == null || id <= 0) {
+            throw new InvalidIdException("ID must be positive");
+        }
+
         User user = userRepository.findById(id)
-                .orElseThrow(() -> new UserNotFoundException("Пользователь не найден"));
+                .orElseThrow(() -> new UserNotFoundException("User not found"));
+
         return UserIdResponse.fromUser(user);
     }
 }
