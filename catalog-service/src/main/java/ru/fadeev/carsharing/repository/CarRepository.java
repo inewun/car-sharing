@@ -9,8 +9,10 @@ import java.util.List;
 /// Интерфейс объединяющий сущности и БД. Наследует JpaRepository, генерирующий SQL запросы
 public interface CarRepository extends JpaRepository<Car, Long>{
 
+    /// Найти все неудаленные машины
     List<Car> findByDeletedAtIsNull();
 
+    /// Найти неудаленные машины конкретного класса
     List<Car> findByDeletedAtIsNullAndCarClassCarClassId(Long classId);
 
 }
