@@ -7,11 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
+use crate::AppState;
 use crate::auth::UserId;
 use crate::error::{AppError, booking_conflict};
 
 pub async fn health(State(pool): State<PgPool>) -> (StatusCode, Json<Value>) {
-    match sqlx::query_scalar!(r#"SELECT 1 AS "one""#)
+    match sqlx::query_scalar::<_, i32>("SELECT 1")
         .fetch_one(&pool)
         .await
     {
@@ -45,32 +46,15 @@ pub struct BookingResponse {
 }
 
 pub async fn create_booking(
-    State(pool): State<PgPool>,
+    State(AppState { pool, catalog }): State<AppState>,
     UserId(user_id): UserId,
     Json(body): Json<CreateBookingRequest>,
 ) -> Result<(StatusCode, Json<BookingResponse>), AppError> {
-    let mut tx = pool.begin().await?;
-    let car = sqlx::query!(
-        // language=SQL
-        r#"
-        SELECT c.id, c.brand_model, c.registration_number, c.tech_status,
-               t.price_per_minute, t.deposit_amount
-        FROM cars c
-        JOIN tariffs t ON t.car_class_id = c.car_class_id
-        WHERE c.id = $1 AND c.deleted_at IS NULL
-        FOR UPDATE OF c
-        "#,
-        body.car_id
-    )
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(AppError::CarNotFound)?;
+    catalog.check_user(user_id).await?;
+    let car = catalog.get_car(body.car_id).await?;
+    let (price_per_minute, deposit_amount) = car.booking_tariff()?;
 
-    if car.tech_status != "ok" {
-        return Err(AppError::CarNotAvailable);
-    }
-
-    let booking = sqlx::query!(
+    let (id, status, start_time) = sqlx::query_as::<_, (i64, String, Option<DateTime<Utc>>)>(
         r#"INSERT INTO bookings (
             user_id, car_id, start_time,
             car_brand_model, car_registration_number,
@@ -79,31 +63,29 @@ pub async fn create_booking(
         VALUES ($1, $2, now(), $3, $4, $5, $6)
         RETURNING id, status, start_time
         "#,
-        user_id,
-        car.id,
-        car.brand_model,
-        car.registration_number,
-        car.price_per_minute,
-        car.deposit_amount
     )
-    .fetch_one(&mut *tx)
+    .bind(user_id)
+    .bind(car.id)
+    .bind(&car.brand_model)
+    .bind(&car.registration_number)
+    .bind(price_per_minute)
+    .bind(deposit_amount)
+    .fetch_one(&pool)
     .await
     .map_err(booking_conflict)?;
-
-    tx.commit().await?;
 
     Ok((
         StatusCode::CREATED,
         Json(BookingResponse {
-            id: booking.id,
+            id,
             user_id,
             car_id: car.id,
-            status: booking.status,
-            start_time: booking.start_time,
+            status,
+            start_time,
             car_brand_model: car.brand_model,
             car_registration_number: car.registration_number,
-            price_per_minute: car.price_per_minute,
-            deposit_amount: car.deposit_amount,
+            price_per_minute,
+            deposit_amount,
         }),
     ))
 }
@@ -118,13 +100,24 @@ pub struct FinishResponse {
     total_amount: Decimal,
 }
 
+#[derive(sqlx::FromRow)]
+struct BookingToFinish {
+    id: i64,
+    car_id: i64,
+    booking_time: DateTime<Utc>,
+    start_time: Option<DateTime<Utc>>,
+    status: String,
+    price_per_minute: Decimal,
+    deposit_amount: Decimal,
+}
+
 pub async fn finish_booking(
     State(pool): State<PgPool>,
     Path(booking_id): Path<i64>,
 ) -> Result<Json<FinishResponse>, AppError> {
     let mut tx = pool.begin().await?;
 
-    let booking = sqlx::query!(
+    let booking = sqlx::query_as::<_, BookingToFinish>(
         r#"
         SELECT id, car_id, booking_time, start_time, status,
             price_per_minute, deposit_amount
@@ -132,8 +125,8 @@ pub async fn finish_booking(
         WHERE id = $1
         FOR UPDATE
         "#,
-        booking_id
     )
+    .bind(booking_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(AppError::BookingNotFound)?;
@@ -144,31 +137,30 @@ pub async fn finish_booking(
 
     let start_time = booking.start_time.unwrap_or(booking.booking_time);
     let end_time = Utc::now();
-    let seconds = (end_time - start_time).num_seconds().max(0);
-    let duration_minutes = ((seconds + 59) / 60).max(1);
-    let total_amount = (booking.price_per_minute * Decimal::from(duration_minutes)).round_dp(2);
+    let (duration_minutes, total_amount) =
+        calculate_charge(start_time, end_time, booking.price_per_minute);
 
-    sqlx::query!(
+    sqlx::query(
         r#"
         UPDATE bookings
         SET end_time = $1, status = 'finished'
         WHERE id = $2
         "#,
-        end_time,
-        booking_id
     )
+    .bind(end_time)
+    .bind(booking_id)
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query!(
+    sqlx::query(
         r#"
         INSERT INTO payments (booking_id, deposit_amount, total_amount, status)
         VALUES ($1, $2, $3, 'paid')
         "#,
-        booking_id,
-        booking.deposit_amount,
-        total_amount
     )
+    .bind(booking_id)
+    .bind(booking.deposit_amount)
+    .bind(total_amount)
     .execute(&mut *tx)
     .await?;
 
@@ -184,7 +176,7 @@ pub async fn finish_booking(
     }))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, sqlx::FromRow)]
 pub struct BookingCard {
     id: i64,
     user_id: i64,
@@ -204,20 +196,19 @@ pub async fn get_booking(
     State(pool): State<PgPool>,
     Path(booking_id): Path<i64>,
 ) -> Result<Json<BookingCard>, AppError> {
-    let card = sqlx::query_as!(
-        BookingCard,
+    let card = sqlx::query_as::<_, BookingCard>(
         r#"
         SELECT b.id, b.user_id, b.car_id, b.status, b.booking_time,
                b.start_time, b.end_time,
                b.car_brand_model, b.car_registration_number,
                b.price_per_minute, b.deposit_amount,
-               p.total_amount AS "total_amount?"
+               p.total_amount
         FROM bookings b
         LEFT JOIN payments p ON p.booking_id = b.id
         WHERE b.id = $1
         "#,
-        booking_id
     )
+    .bind(booking_id)
     .fetch_optional(&pool)
     .await?
     .ok_or(AppError::BookingNotFound)?;
@@ -234,21 +225,20 @@ pub async fn list_bookings(
     State(pool): State<PgPool>,
     Query(params): Query<ListBookingsParams>,
 ) -> Result<Json<Vec<BookingCard>>, AppError> {
-    let cards = sqlx::query_as!(
-        BookingCard,
+    let cards = sqlx::query_as::<_, BookingCard>(
         r#"
         SELECT b.id, b.user_id, b.car_id, b.status, b.booking_time,
                b.start_time, b.end_time,
                b.car_brand_model, b.car_registration_number,
                b.price_per_minute, b.deposit_amount,
-               p.total_amount AS "total_amount?"
+               p.total_amount
         FROM bookings b
         LEFT JOIN payments p ON p.booking_id = b.id
         WHERE b.user_id = $1
         ORDER BY b.booking_time DESC
         "#,
-        params.user_id
     )
+    .bind(params.user_id)
     .fetch_all(&pool)
     .await?;
 
@@ -263,26 +253,87 @@ pub struct CarStatusResponse {
 }
 
 pub async fn car_status(
-    State(pool): State<PgPool>,
+    State(AppState { pool, catalog }): State<AppState>,
     Path(car_id): Path<i64>,
 ) -> Result<Json<CarStatusResponse>, AppError> {
-    let row = sqlx::query!(
+    catalog.get_car(car_id).await?;
+
+    let booking_id = sqlx::query_scalar::<_, i64>(
         r#"
-        SELECT c.id, b.id AS "booking_id?"
-        FROM cars c
-        LEFT JOIN bookings b
-               ON b.car_id = c.id AND b.status IN ('active', 'incident')
-        WHERE c.id = $1 AND c.deleted_at IS NULL
+        SELECT id FROM bookings
+        WHERE car_id = $1 AND status IN ('active', 'incident')
         "#,
-        car_id
     )
+    .bind(car_id)
     .fetch_optional(&pool)
-    .await?
-    .ok_or(AppError::CarNotFound)?;
+    .await?;
 
     Ok(Json(CarStatusResponse {
-        car_id: row.id,
-        occupied: row.booking_id.is_some(),
-        booking_id: row.booking_id,
+        car_id,
+        occupied: booking_id.is_some(),
+        booking_id,
     }))
+}
+
+fn calculate_charge(
+    start_time: DateTime<Utc>,
+    end_time: DateTime<Utc>,
+    price_per_minute: Decimal,
+) -> (i64, Decimal) {
+    let seconds = (end_time - start_time).num_seconds().max(0);
+    let duration_minutes = ((seconds + 59) / 60).max(1);
+    let total_amount = (price_per_minute * Decimal::from(duration_minutes)).round_dp(2);
+    (duration_minutes, total_amount)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeDelta;
+
+    // Минимум одна минута начисляется даже при нулевой или отрицательной длительности.
+    #[test]
+    fn charge_has_a_one_minute_minimum() {
+        let start = DateTime::UNIX_EPOCH;
+        let rate = Decimal::new(125, 2);
+
+        for elapsed_ms in [-60_000, 0, 1, 59_999] {
+            let end = start + TimeDelta::milliseconds(elapsed_ms);
+            assert_eq!(calculate_charge(start, end, rate), (1, rate));
+        }
+    }
+
+    // Доли секунды отбрасываются, а оставшиеся секунды округляются вверх до минут.
+    #[test]
+    fn charge_rounds_whole_seconds_up_to_minutes() {
+        let start = DateTime::UNIX_EPOCH;
+        let rate = Decimal::new(125, 2);
+
+        for (elapsed_ms, expected_minutes, expected_cents) in [
+            (60_000, 1, 125),
+            (60_999, 1, 125),
+            (61_000, 2, 250),
+            (120_000, 2, 250),
+        ] {
+            let end = start + TimeDelta::milliseconds(elapsed_ms);
+            assert_eq!(
+                calculate_charge(start, end, rate),
+                (expected_minutes, Decimal::new(expected_cents, 2)),
+                "elapsed milliseconds: {elapsed_ms}"
+            );
+        }
+    }
+
+    // До копеек округляется итоговая сумма после умножения тарифа на число минут.
+    #[test]
+    fn charge_rounds_the_total_after_multiplying_by_minutes() {
+        let start = DateTime::UNIX_EPOCH;
+        let end = start + TimeDelta::minutes(3);
+        let rate = Decimal::new(1234, 3);
+
+        assert_eq!(
+            calculate_charge(start, end, rate),
+            (3, Decimal::new(370, 2))
+        );
+    }
 }
