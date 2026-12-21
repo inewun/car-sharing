@@ -6,7 +6,6 @@ import jakarta.validation.constraints.NotNull;
 import lombok.Getter;
 import lombok.Setter;
 import ru.fadeev.carsharing.model.Car;
-import ru.fadeev.carsharing.model.CarClass;
 
 import java.math.BigDecimal;
 
