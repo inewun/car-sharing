@@ -44,4 +44,8 @@ public class User {
     @Column(name = "status", nullable = false)
     private String status;
 
+    public boolean isActiveClient() {
+        return "active".equals(status) && "client".equals(role);
+    }
+
 }

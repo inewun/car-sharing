@@ -15,16 +15,18 @@ import java.time.LocalDate;
 @Setter
 public class UserCreateRequest {
 
+    @Size(max=255)
     @Email
     @NotBlank(message="Email is required.")
     private String email;
 
-    @Size(min=6, message="The password must be longer than 6 characters.")
+    @Size(min=6, message="The password must contain at least 6 characters.")
     @NotBlank(message="Password is required.")
     private String password;
 
     @JsonProperty("full_name")
     @NotBlank(message="Name is required.")
+    @Size(max=150)
     private String fullName;
 
     @JsonProperty("birth_date")
@@ -32,16 +34,22 @@ public class UserCreateRequest {
     private LocalDate birthDate;
 
     @NotBlank(message="Phone number is required.")
+    @Size(max=20)
     private String phone;
 
     @JsonProperty("driver_license")
     @NotBlank(message="Driver license is required.")
+    @Size(max=20)
     private String driverLicense;
+
+    @jakarta.validation.constraints.AssertTrue(message="Password exceeds 72 UTF-8 bytes")
+    public boolean isPasswordLengthValid() {
+        return password == null || password.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 72;
+    }
 
     public User toNewUser() {
         User user = new User();
         user.setEmail(this.email);
-        user.setPasswordHash(this.password);//сделать хеширование
         user.setFullName(this.fullName);
         user.setBirthDate(this.birthDate);
         user.setPhone(this.phone);

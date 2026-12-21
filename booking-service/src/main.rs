@@ -19,6 +19,7 @@ use crate::handlers::{
 pub(crate) struct AppState {
     pool: PgPool,
     catalog: CatalogClient,
+    jwt_key: jsonwebtoken::DecodingKey,
 }
 
 impl axum::extract::FromRef<AppState> for PgPool {
@@ -31,6 +32,10 @@ impl axum::extract::FromRef<AppState> for PgPool {
 async fn main() {
     let _ = dotenvy::dotenv();
     tracing_subscriber::fmt::init();
+
+    let secret = env::var("JWT_SECRET").expect("JWT_SECRET is required");
+    assert!(secret.len() >= 32, "JWT_SECRET must be at least 32 bytes");
+    let jwt_key = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes());
 
     let database_url = env::var("BOOKING_DATABASE_URL")
         .unwrap_or_else(|_| "postgres://booking:booking@127.0.0.1:5433/booking".to_owned());
@@ -55,9 +60,13 @@ async fn main() {
         .route("/api/bookings/{id}", get(get_booking))
         .route("/api/bookings/{id}/finish", patch(finish_booking))
         .route("/api/cars/{id}/status", get(car_status))
-        .with_state(AppState { pool, catalog });
+        .with_state(AppState {
+            pool,
+            catalog,
+            jwt_key,
+        });
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8081")
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:8081")
         .await
         .expect("Failed to occupy port 8081");
 

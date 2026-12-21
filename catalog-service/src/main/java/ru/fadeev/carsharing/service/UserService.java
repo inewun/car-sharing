@@ -15,7 +15,9 @@ import ru.fadeev.carsharing.repository.UserRepository;
 
 import java.time.LocalDate;
 import java.time.Period;
+import java.nio.charset.StandardCharsets;
 import java.util.Optional;
+import ru.fadeev.carsharing.DTO.User.LoginRequest;
 
 @Service
 @RequiredArgsConstructor
@@ -23,6 +25,19 @@ public class UserService {
 
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
+
+    private final TokenService tokens;
+
+    @Transactional(readOnly = true)
+    public Optional<String> login(LoginRequest request) {
+        if (request.password().getBytes(StandardCharsets.UTF_8).length > 72) {
+            return Optional.empty();
+        }
+        return userRepository.findByEmailIgnoreCase(request.email())
+                .filter(User::isActiveClient)
+                .filter(user -> passwordEncoder.matches(request.password(), user.getPasswordHash()))
+                .map(user -> tokens.issue(user.getUserId()));
+    }
 
     @Transactional
     public UserResponse createUser(UserCreateRequest request) {
@@ -49,7 +64,7 @@ public class UserService {
             throw new InvalidIdException("ID must be positive");
         }
 
-        User user = userRepository.findById(id)
+        User user = userRepository.findById(id).filter(User::isActiveClient)
                 .orElseThrow(() -> new UserNotFoundException("User not found"));
 
         return UserIdResponse.fromUser(user);

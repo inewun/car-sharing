@@ -18,6 +18,8 @@ pub(crate) struct CatalogCar {
     pub brand_model: String,
     pub registration_number: String,
     tech_status: String,
+    #[serde(default)]
+    pending_maintenance: bool,
     #[serde(default, with = "rust_decimal::serde::arbitrary_precision_option")]
     price_per_minute: Option<Decimal>,
     #[serde(default, with = "rust_decimal::serde::arbitrary_precision_option")]
@@ -26,10 +28,14 @@ pub(crate) struct CatalogCar {
 
 impl CatalogCar {
     pub fn booking_tariff(&self) -> Result<(Decimal, Decimal), AppError> {
-        let price_per_minute = self.price_per_minute.ok_or(AppError::CarNotFound)?;
-        let deposit_amount = self.deposit_amount.ok_or(AppError::CarNotFound)?;
+        let price_per_minute = self.price_per_minute.ok_or(AppError::CarNotAvailable)?;
+        let deposit_amount = self.deposit_amount.ok_or(AppError::CarNotAvailable)?;
 
-        if self.tech_status != "ok" {
+        if self.tech_status != "ok"
+            || self.pending_maintenance
+            || price_per_minute <= Decimal::ZERO
+            || deposit_amount < Decimal::ZERO
+        {
             return Err(AppError::CarNotAvailable);
         }
 
@@ -51,49 +57,52 @@ impl CatalogClient {
     }
 
     pub async fn get_car(&self, car_id: i64) -> Result<CatalogCar, AppError> {
-        let cars = self.fetch_cars().await.map_err(|err| {
-            tracing::error!("Catalog request failed: {err}");
-            AppError::CatalogUnavailable
-        })?;
-
-        cars.into_iter()
-            .find(|car| car.id == car_id)
-            .ok_or(AppError::CarNotFound)
+        let car: CatalogCar = self
+            .fetch(&format!("cars/{car_id}"), AppError::CarNotFound)
+            .await?;
+        if car.id != car_id {
+            return Err(AppError::CatalogUnavailable);
+        }
+        Ok(car)
     }
 
     pub async fn check_user(&self, user_id: i64) -> Result<(), AppError> {
-        if user_id <= 0 {
-            return Err(AppError::MissingUserId);
+        #[derive(Deserialize)]
+        struct User {
+            id: i64,
         }
+        let user: User = self
+            .fetch(&format!("users/{user_id}"), AppError::UserNotFound)
+            .await?;
+        if user.id != user_id {
+            return Err(AppError::CatalogUnavailable);
+        }
+        Ok(())
+    }
 
+    async fn fetch<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        missing: AppError,
+    ) -> Result<T, AppError> {
+        let unavailable = |err: reqwest::Error| {
+            tracing::error!("Catalog request failed: {err}");
+            AppError::CatalogUnavailable
+        };
         let response = self
             .http
-            .get(format!("{}/api/users/{user_id}", self.base_url))
+            .get(format!("{}/api/{path}", self.base_url))
             .send()
             .await
-            .map_err(|err| {
-                tracing::error!("User lookup failed: {err}");
-                AppError::CatalogUnavailable
-            })?;
-
+            .map_err(unavailable)?;
         match response.status() {
-            reqwest::StatusCode::OK => Ok(()),
-            reqwest::StatusCode::NOT_FOUND => Err(AppError::UserNotFound),
+            reqwest::StatusCode::OK => response.json().await.map_err(unavailable),
+            reqwest::StatusCode::NOT_FOUND => Err(missing),
             status => {
-                tracing::error!("User lookup returned HTTP {status}");
+                tracing::error!("Catalog returned HTTP {status}");
                 Err(AppError::CatalogUnavailable)
             }
         }
-    }
-
-    async fn fetch_cars(&self) -> Result<Vec<CatalogCar>, reqwest::Error> {
-        self.http
-            .get(format!("{}/api/cars", self.base_url))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await
     }
 }
 
@@ -117,7 +126,7 @@ mod tests {
                 move || async move { (status, [(header::CONTENT_TYPE, "application/json")], body) },
             );
         let app = Router::new()
-            .route("/api/cars", reply.clone())
+            .route("/api/cars/2", reply.clone())
             .route("/api/users/2", reply);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = CatalogClient::new(&format!("http://{}", listener.local_addr().unwrap()));
@@ -132,7 +141,7 @@ mod tests {
     async fn finds_car_and_reads_its_tariff() {
         let (client, server) = mock_catalog(
             StatusCode::OK,
-            r#"[{"id":2,"brand_model":"Kia Rio","registration_number":"A002AA","tech_status":"ok","price_per_minute":12.34,"deposit_amount":500}]"#,
+            r#"{"id":2,"brand_model":"Kia Rio","registration_number":"A002AA","tech_status":"ok","price_per_minute":12.34,"deposit_amount":500}"#,
         )
         .await;
 
@@ -149,10 +158,10 @@ mod tests {
         server.abort();
     }
 
-    // Пустой список машин даёт ту же ошибку, что и отсутствующий ID.
+    // Удалённая машина недоступна.
     #[tokio::test]
-    async fn empty_catalog_returns_car_not_found() {
-        let (client, server) = mock_catalog(StatusCode::OK, "[]").await;
+    async fn deleted_car_returns_car_not_found() {
+        let (client, server) = mock_catalog(StatusCode::NOT_FOUND, "").await;
 
         assert!(matches!(
             client.get_car(2).await,
@@ -166,7 +175,7 @@ mod tests {
     async fn rejects_car_under_maintenance() {
         let (client, server) = mock_catalog(
             StatusCode::OK,
-            r#"[{"id":2,"brand_model":"Kia Rio","registration_number":"A002AA","tech_status":"maintenance","price_per_minute":12.34,"deposit_amount":500}]"#,
+            r#"{"id":2,"brand_model":"Kia Rio","registration_number":"A002AA","tech_status":"maintenance","price_per_minute":12.34,"deposit_amount":500}"#,
         )
         .await;
 
@@ -183,12 +192,15 @@ mod tests {
     async fn rejects_booking_without_a_tariff() {
         let (client, server) = mock_catalog(
             StatusCode::OK,
-            r#"[{"id":2,"brand_model":"Kia Rio","registration_number":"A002AA","tech_status":"ok","price_per_minute":null}]"#,
+            r#"{"id":2,"brand_model":"Kia Rio","registration_number":"A002AA","tech_status":"ok","price_per_minute":null}"#,
         )
         .await;
 
         let car = client.get_car(2).await.ok().unwrap();
-        assert!(matches!(car.booking_tariff(), Err(AppError::CarNotFound)));
+        assert!(matches!(
+            car.booking_tariff(),
+            Err(AppError::CarNotAvailable)
+        ));
         server.abort();
     }
 
@@ -218,6 +230,24 @@ mod tests {
             );
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_catalog_ids() {
+        let (client, server) = mock_catalog(
+            StatusCode::OK,
+            r#"{"id":3,"brand_model":"Rio","registration_number":"A003AA","tech_status":"ok"}"#,
+        )
+        .await;
+        assert!(matches!(
+            client.check_user(2).await,
+            Err(AppError::CatalogUnavailable)
+        ));
+        assert!(matches!(
+            client.get_car(2).await,
+            Err(AppError::CatalogUnavailable)
+        ));
+        server.abort();
     }
 
     // Проверка пользователя учитывает статусы ответа Java.

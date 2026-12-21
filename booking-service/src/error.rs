@@ -10,7 +10,7 @@ pub enum AppError {
     ActiveBookingExists,
     BookingNotFound,
     BookingNotActive,
-    MissingUserId,
+    Unauthorized,
     UserNotFound,
     CatalogUnavailable,
     Internal,
@@ -23,7 +23,7 @@ impl IntoResponse for AppError {
             AppError::CarNotAvailable => (
                 StatusCode::CONFLICT,
                 "car_not_available",
-                "Машина на обслуживании",
+                "Машина недоступна для бронирования",
             ),
             AppError::CarAlreadyBooked => (
                 StatusCode::CONFLICT,
@@ -45,10 +45,10 @@ impl IntoResponse for AppError {
                 "booking_not_active",
                 "Поездка уже завершена",
             ),
-            AppError::MissingUserId => (
-                StatusCode::BAD_REQUEST,
-                "missing_user_id",
-                "Не передан заголовок X-User-Id",
+            AppError::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Требуется действительный Bearer-токен",
             ),
             AppError::UserNotFound => (
                 StatusCode::NOT_FOUND,

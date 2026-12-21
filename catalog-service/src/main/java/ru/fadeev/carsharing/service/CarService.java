@@ -40,6 +40,13 @@ public class CarService {
     }
 
     @Transactional(readOnly = true)
+    public java.util.Optional<CarResponse> getCar(Long id) {
+        return carRepository.findByCarIdAndDeletedAtIsNull(id)
+                .map(car -> CarResponse.fromEntities(car, tariffRepository
+                        .findByCarClassCarClassId(car.getCarClass().getCarClassId()).orElse(null)));
+    }
+
+    @Transactional(readOnly = true)
     public List<CarResponse> getCars(Long carClassId){
         List<Tariff> tariffs = tariffRepository.findAll();
         List<Car> cars;

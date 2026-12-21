@@ -28,6 +28,9 @@ public class CarResponse {
         @JsonProperty("tech_status")
         private String techStatus;
 
+        @JsonProperty("pending_maintenance")
+        private Boolean pendingMaintenance;
+
         private Integer mileage;
 
         private BigDecimal latitude;
@@ -46,6 +49,7 @@ public class CarResponse {
             response.setRegistrationNumber(car.getRegistrationNumber());
             response.setBrandModel(car.getBrandModel());
             response.setTechStatus(car.getTechStatus());
+            response.setPendingMaintenance(car.getPendingMaintenance());
             response.setMileage(car.getMileage());
             response.setLatitude(car.getLatitude());
             response.setLongitude(car.getLongitude());
