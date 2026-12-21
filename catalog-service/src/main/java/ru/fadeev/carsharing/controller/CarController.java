@@ -21,6 +21,11 @@ public class CarController {
         return carService.getClasses();
     }
 
+    @GetMapping("/cars/{id}")
+    public org.springframework.http.ResponseEntity<CarResponse> getCar(@PathVariable("id") Long id) {
+        return org.springframework.http.ResponseEntity.of(carService.getCar(id));
+    }
+
     @GetMapping("/cars")
     public List<CarResponse> getCars(@RequestParam(name="class_id", required = false) Long carClassId) {
         return carService.getCars(carClassId);

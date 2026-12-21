@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -46,7 +46,7 @@ pub struct BookingResponse {
 }
 
 pub async fn create_booking(
-    State(AppState { pool, catalog }): State<AppState>,
+    State(AppState { pool, catalog, .. }): State<AppState>,
     UserId(user_id): UserId,
     Json(body): Json<CreateBookingRequest>,
 ) -> Result<(StatusCode, Json<BookingResponse>), AppError> {
@@ -113,6 +113,7 @@ struct BookingToFinish {
 
 pub async fn finish_booking(
     State(pool): State<PgPool>,
+    UserId(user_id): UserId,
     Path(booking_id): Path<i64>,
 ) -> Result<Json<FinishResponse>, AppError> {
     let mut tx = pool.begin().await?;
@@ -122,11 +123,12 @@ pub async fn finish_booking(
         SELECT id, car_id, booking_time, start_time, status,
             price_per_minute, deposit_amount
         FROM bookings
-        WHERE id = $1
+        WHERE id = $1 AND user_id = $2
         FOR UPDATE
         "#,
     )
     .bind(booking_id)
+    .bind(user_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(AppError::BookingNotFound)?;
@@ -136,7 +138,9 @@ pub async fn finish_booking(
     }
 
     let start_time = booking.start_time.unwrap_or(booking.booking_time);
-    let end_time = Utc::now();
+    let end_time = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
     let (duration_minutes, total_amount) =
         calculate_charge(start_time, end_time, booking.price_per_minute);
 
@@ -194,6 +198,7 @@ pub struct BookingCard {
 
 pub async fn get_booking(
     State(pool): State<PgPool>,
+    UserId(user_id): UserId,
     Path(booking_id): Path<i64>,
 ) -> Result<Json<BookingCard>, AppError> {
     let card = sqlx::query_as::<_, BookingCard>(
@@ -205,10 +210,11 @@ pub async fn get_booking(
                p.total_amount
         FROM bookings b
         LEFT JOIN payments p ON p.booking_id = b.id
-        WHERE b.id = $1
+        WHERE b.id = $1 AND b.user_id = $2
         "#,
     )
     .bind(booking_id)
+    .bind(user_id)
     .fetch_optional(&pool)
     .await?
     .ok_or(AppError::BookingNotFound)?;
@@ -216,14 +222,9 @@ pub async fn get_booking(
     Ok(Json(card))
 }
 
-#[derive(Deserialize)]
-pub struct ListBookingsParams {
-    user_id: i64,
-}
-
 pub async fn list_bookings(
     State(pool): State<PgPool>,
-    Query(params): Query<ListBookingsParams>,
+    UserId(user_id): UserId,
 ) -> Result<Json<Vec<BookingCard>>, AppError> {
     let cards = sqlx::query_as::<_, BookingCard>(
         r#"
@@ -238,7 +239,7 @@ pub async fn list_bookings(
         ORDER BY b.booking_time DESC
         "#,
     )
-    .bind(params.user_id)
+    .bind(user_id)
     .fetch_all(&pool)
     .await?;
 
@@ -249,11 +250,10 @@ pub async fn list_bookings(
 pub struct CarStatusResponse {
     car_id: i64,
     occupied: bool,
-    booking_id: Option<i64>,
 }
 
 pub async fn car_status(
-    State(AppState { pool, catalog }): State<AppState>,
+    State(AppState { pool, catalog, .. }): State<AppState>,
     Path(car_id): Path<i64>,
 ) -> Result<Json<CarStatusResponse>, AppError> {
     catalog.get_car(car_id).await?;
@@ -271,7 +271,6 @@ pub async fn car_status(
     Ok(Json(CarStatusResponse {
         car_id,
         occupied: booking_id.is_some(),
-        booking_id,
     }))
 }
 
@@ -280,8 +279,9 @@ fn calculate_charge(
     end_time: DateTime<Utc>,
     price_per_minute: Decimal,
 ) -> (i64, Decimal) {
-    let seconds = (end_time - start_time).num_seconds().max(0);
-    let duration_minutes = ((seconds + 59) / 60).max(1);
+    let elapsed = end_time - start_time;
+    let whole = elapsed.num_minutes();
+    let duration_minutes = (whole + i64::from(elapsed > chrono::TimeDelta::minutes(whole))).max(1);
     let total_amount = (price_per_minute * Decimal::from(duration_minutes)).round_dp(2);
     (duration_minutes, total_amount)
 }
@@ -303,15 +303,16 @@ mod tests {
         }
     }
 
-    // Доли секунды отбрасываются, а оставшиеся секунды округляются вверх до минут.
+    // Каждая начатая минута оплачивается, включая доли секунды.
     #[test]
-    fn charge_rounds_whole_seconds_up_to_minutes() {
+    fn charge_rounds_partial_seconds_up_to_minutes() {
         let start = DateTime::UNIX_EPOCH;
         let rate = Decimal::new(125, 2);
 
         for (elapsed_ms, expected_minutes, expected_cents) in [
             (60_000, 1, 125),
-            (60_999, 1, 125),
+            (60_001, 2, 250),
+            (60_999, 2, 250),
             (61_000, 2, 250),
             (120_000, 2, 250),
         ] {

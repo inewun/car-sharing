@@ -29,6 +29,9 @@ public class UserServiceTest {
     @Mock
     private PasswordEncoder passwordEncoder;
 
+    @Mock
+    private TokenService tokenService;
+
     @InjectMocks
     private UserService userService;
 
@@ -67,10 +70,23 @@ public class UserServiceTest {
     void getuserById_Success() {
         User user = new User();
         user.setUserId(2L);
+        user.setRole("client");
+        user.setStatus("active");
         when(userRepository.findById(2L)).thenReturn(Optional.of(user));
 
         UserIdResponse response = userService.getUserById(2L);
         assertEquals(2L, response.getId());
+    }
+
+    @Test
+    void getUserById_RejectsBlockedClient() {
+        User user = new User();
+        user.setUserId(3L);
+        user.setRole("client");
+        user.setStatus("blocked");
+        when(userRepository.findById(3L)).thenReturn(Optional.of(user));
+
+        assertThrows(UserNotFoundException.class, () -> userService.getUserById(3L));
     }
 
     // Поиск не найден

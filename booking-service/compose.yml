@@ -10,10 +10,10 @@ services:
     volumes:
       - booking-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U booking -d booking"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U booking -d booking"]
       interval: 2s
       timeout: 3s
-      retries: 10
+      retries: 30
 
 volumes:
   booking-data:
